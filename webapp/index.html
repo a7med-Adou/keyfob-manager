@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>KeyFob Manager</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>KeyFob Manager</h1>
+  <div class="conn">
+    <span id="dot" class="dot off" title="Device connection"></span>
+    <span id="conn-label">Disconnected</span>
+    <button id="btn-connect">Connect</button>
+    <button id="btn-disconnect" disabled>Disconnect</button>
+  </div>
+</header>
+
+<nav id="tabs">
+  <button data-tab="home" class="active">Home</button>
+  <button data-tab="config">Configuration</button>
+  <button data-tab="security">Security</button>
+  <button data-tab="slots">Slots</button>
+  <button data-tab="oath">Accounts</button>
+  <button data-tab="log">Log</button>
+</nav>
+
+<main>
+  <!-- ============ Home ============ -->
+  <section id="tab-home" class="tab active">
+    <div class="card">
+      <h2>Device</h2>
+      <table class="kv">
+        <tr><td>Type</td><td id="d-type">—</td></tr>
+        <tr><td>Product</td><td id="d-product">—</td></tr>
+        <tr><td>Platform</td><td id="d-platform">—</td></tr>
+        <tr><td>Firmware version</td><td id="d-version">—</td></tr>
+        <tr><td>Serial number</td><td id="d-serial">—</td></tr>
+        <tr><td>PIN set</td><td id="d-pinset">—</td></tr>
+      </table>
+    </div>
+    <div class="card">
+      <h2>Memory Info</h2>
+      <table class="kv">
+        <tr><td>Total storage</td><td id="d-mem-total">—</td></tr>
+        <tr><td>Used</td><td id="d-mem-used">—</td></tr>
+        <tr><td>Free</td><td id="d-mem-free">—</td></tr>
+        <tr><td>Stored records</td><td id="d-mem-files">—</td></tr>
+      </table>
+    </div>
+    <div class="card">
+      <h2>Device time</h2>
+      <p>Device time: <code id="d-time">—</code></p>
+      <button id="btn-sync-time">Sync device time</button>
+      <p class="hint">TOTP needs the device clock. Sync it after every connect
+      (the desktop app uses a background agent for the same purpose).</p>
+    </div>
+    <div class="card">
+      <h2>Recovery</h2>
+      <button id="btn-bootsel" class="warn">Reboot to BOOTSEL</button>
+      <p class="hint">Restarts the device into its USB bootloader (a drive named
+      <code>RP2350</code> appears). Use it only for firmware updates or recovery.</p>
+    </div>
+  </section>
+
+  <!-- ============ Configuration ============ -->
+  <section id="tab-config" class="tab">
+    <div class="card">
+      <h2>Identity</h2>
+      <label>Device name (USB product string)
+        <input id="c-name" maxlength="31" placeholder="KeyFob">
+      </label>
+    </div>
+    <div class="card">
+      <h2>Timeouts &amp; LED</h2>
+      <label>Presence timeout (s)
+        <input id="c-timeout" type="number" min="1" max="60" value="15">
+      </label>
+      <label>LED brightness (0–15)
+        <input id="c-bright" type="number" min="0" max="15" value="6">
+      </label>
+      <label class="chk"><input id="c-steady" type="checkbox"> LED steady (no blink)</label>
+      <label class="chk"><input id="c-kbd" type="checkbox" checked> Keyboard interface enabled
+        (typing slots; challenge-response stays available when off)</label>
+    </div>
+    <div class="card">
+      <button id="btn-apply-config" class="primary">Apply configuration</button>
+      <p class="hint warn-text">Applies persistent state to the device. Check the
+      values before applying.</p>
+    </div>
+  </section>
+
+  <!-- ============ Security ============ -->
+  <section id="tab-security" class="tab">
+    <div class="card">
+      <h2>State</h2>
+      <table class="kv">
+        <tr><td>Locked</td><td id="s-locked">—</td></tr>
+        <tr><td>Retries left</td><td id="s-retries">—</td></tr>
+      </table>
+      <button id="btn-refresh-state">Refresh</button>
+    </div>
+    <div class="card">
+      <h2>Set PIN (only when no PIN exists)</h2>
+      <label>New PIN (4–64 chars)<input id="pin-new" type="password"></label>
+      <label>Repeat<input id="pin-new2" type="password"></label>
+      <button id="btn-pin-set">Set PIN</button>
+    </div>
+    <div class="card">
+      <h2>Change PIN</h2>
+      <label>Current PIN<input id="pin-old" type="password"></label>
+      <label>New PIN<input id="pin-chnew" type="password"></label>
+      <button id="btn-pin-change">Change PIN</button>
+    </div>
+    <div class="card">
+      <h2>Unlock / Lock</h2>
+      <label>PIN<input id="pin-verify" type="password"></label>
+      <button id="btn-pin-verify" class="primary">Verify &amp; unlock</button>
+      <button id="btn-lock">Lock</button>
+    </div>
+    <div class="card danger">
+      <h2>Factory reset</h2>
+      <p>Erases PIN, all slots and all accounts. Requires touching the presence
+      contact (bridge GP8 to GND) within 30 s.</p>
+      <label class="chk"><input id="reset-confirm" type="checkbox"> I understand this is irreversible</label>
+      <button id="btn-factory-reset" class="danger" disabled>Factory reset</button>
+    </div>
+  </section>
+
+  <!-- ============ Slots ============ -->
+  <section id="tab-slots" class="tab">
+    <div class="card">
+      <h2>OTP / challenge-response slots</h2>
+      <p class="hint">Four independent slots. Static password and HOTP type
+      through the keyboard interface; challenge-response answers host
+      challenges (verified by the host, never typed).</p>
+      <div id="slots"></div>
+      <button id="btn-add-slot">Add / update selected</button>
+    </div>
+  </section>
+
+  <!-- ============ Accounts ============ -->
+  <section id="tab-oath" class="tab">
+    <div class="card">
+      <h2>OATH accounts</h2>
+      <table id="oath-table" class="list">
+        <thead><tr><th>Label</th><th>Kind</th><th>Digits</th><th>Code</th><th></th></tr></thead>
+        <tbody id="oath-body"></tbody>
+      </table>
+      <button id="btn-oath-refresh">Refresh</button>
+      <button id="btn-oath-codes">Compute all codes</button>
+    </div>
+    <div class="card">
+      <h2>Add account</h2>
+      <label>Label<input id="o-label" maxlength="31" placeholder="example@service"></label>
+      <label>Kind
+        <select id="o-kind">
+          <option value="0">TOTP (time-based)</option>
+          <option value="1">HOTP (counter-based)</option>
+        </select>
+      </label>
+      <label>Algorithm
+        <select id="o-algo">
+          <option value="0">SHA-1</option>
+          <option value="1">SHA-256</option>
+        </select>
+      </label>
+      <label>Digits
+        <select id="o-digits"><option>6</option><option>7</option><option>8</option></select>
+      </label>
+      <label>Period (TOTP, s)<input id="o-period" type="number" min="15" max="120" value="30"></label>
+      <label>Counter (HOTP)<input id="o-counter" type="number" min="0" value="0"></label>
+      <label>Secret (Base32 or hex)<input id="o-secret" placeholder="e.g. JBSWY3DPEHPK3PXP"></label>
+      <button id="btn-oath-add" class="primary">Add account</button>
+    </div>
+  </section>
+
+  <!-- ============ Log ============ -->
+  <section id="tab-log" class="tab">
+    <div class="card">
+      <h2>Log</h2>
+      <pre id="log"></pre>
+      <button id="btn-clear-log">Clear</button>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <span>KeyFob Manager — clean-room companion app (WebHID, Chromium/Edge).</span>
+</footer>
+
+<dialog id="modal">
+  <h3 id="modal-title"></h3>
+  <p id="modal-text"></p>
+  <form method="dialog"><button class="primary">OK</button></form>
+</dialog>
+
+<script src="app.js"></script>
+</body>
+</html>

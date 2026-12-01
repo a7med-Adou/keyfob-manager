@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>KeyFob — HID Read Test</title>
+<style>
+  body { font-family: system-ui, sans-serif; background: #10151d; color: #dbe2ec; margin: 0; padding: 2rem; }
+  h1 { font-size: 1.2rem; }
+  button { background: #2d72d2; color: #fff; border: 0; border-radius: 6px; padding: .55rem 1rem; font-size: .9rem; cursor: pointer; margin-right: .5rem; margin-bottom: .5rem; }
+  button.warn { background: #a8651f; }
+  button:disabled { opacity: .5; cursor: default; }
+  #out { background: #0a0e14; border: 1px solid #2a3341; border-radius: 8px; padding: 1rem; margin-top: 1rem; white-space: pre-wrap; font-family: Consolas, monospace; font-size: .82rem; line-height: 1.5; max-height: 70vh; overflow-y: auto; }
+  .ok { color: #6fd08c; } .err { color: #e06c75; } .dim { color: #7d8794; }
+</style>
+</head>
+<body>
+<h1>HID Read Test — can this browser see and talk to your Pico?</h1>
+<p>This page makes no changes to the device. It only reads identity and, optionally,
+sends one harmless PING report.</p>
+<button id="b-perm">1. Already-permitted devices</button>
+<button id="b-scan">2. Scan for any HID device…</button>
+<button id="b-ping" class="warn" disabled>3. Send KFP PING to selected device</button>
+<div id="out" class="dim">Open me in Chrome or Edge, plug the Pico in, then click 2 (Scan). Pick your Pico in the chooser. Nothing is written to it.</div>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const out = $("out");
+let device = null;
+
+function log(msg, cls) {
+  out.classList.remove("dim");
+  const span = document.createElement("span");
+  if (cls) span.className = cls;
+  span.textContent = msg + "\n";
+  out.appendChild(span);
+  out.scrollTop = out.scrollHeight;
+}
+const hex = (n, w = 4) => "0x" + n.toString(16).toUpperCase().padStart(w, "0");
+
+function describe(d, prefix) {
+  log(prefix + d.productName + "  (vendor " + hex(d.vendorId) + ", product " + hex(d.productId) + ")", "ok");
+  if (!d.collections.length) {
+    log(prefix + "  no top-level collections exposed to the browser", "err");
+    return;
+  }
+  d.collections.forEach((c, i) => {
+    log(prefix + "  collection " + i + ": usagePage " + hex(c.usagePage) + " usage " + hex(c.usage) +
+        (c.usagePage === 0xFF60 ? "   <-- KeyFob vendor interface found" : ""));
+    (c.reports || []).forEach(r => {
+      const io = r.isInput ? "input" : r.isOutput ? "output" : "feature";
+      log(prefix + "    reportId " + r.reportId + " (" + io + "), " + (r.items ? r.items.length : "?") + " field(s)");
+    });
+  });
+}
+
+function needWebHID() {
+  if (!navigator.hid) {
+    log("navigator.hid is missing. Use Chrome or Edge (WebHID is not in Firefox/Safari).", "err");
+    return true;
+  }
+  return false;
+}
+
+$("b-perm").onclick = async () => {
+  if (needWebHID()) return;
+  const devs = await navigator.hid.getDevices();
+  if (!devs.length) {
+    log("No devices have been granted yet. Click 2 (Scan) and choose your Pico in the chooser.", "dim");
+    return;
+  }
+  log("== " + devs.length + " already-permitted device(s):");
+  devs.forEach(d => describe(d, "  "));
+};
+
+$("b-scan").onclick = async () => {
+  if (needWebHID()) return;
+  try {
+    // Empty filter list = show every HID device in the chooser, including your Pico.
+    const [d] = await navigator.hid.requestDevice({ filters: [] });
+    if (!d) { log("Chooser closed without selecting a device.", "dim"); return; }
+    device = d;
+    $("b-ping").disabled = false;
+    log("== Selected device:", "ok");
+    describe(d, "  ");
+    if (!d.opened) await d.open();
+    log("Device opened for reading. You may now click 3 (PING) — or stop here; opening alone proves visibility.", "ok");
+  } catch (e) {
+    log("Scan failed: " + e.message, "err");
+  }
+};
+
+$("b-ping").onclick = async () => {
+  if (!device) return;
+  try {
+    if (!device.opened) await device.open();
+    // KFP v1 frame: CID 0xFFFFFFFF (little-endian), SEQ 0x80 (init), payload CMD 0x01 PING, LEN 0.
+    const reportId = device.collections?.[0]?.reports?.find(r => !r.isInput)?.reportId ?? 0;
+    const frame = new Uint8Array(64);
+    frame.set([0xFF, 0xFF, 0xFF, 0xFF, 0x80, 0x01, 0x00, 0x00], 0);
+    let got = false;
+    const onReport = (e) => {
+      got = true;
+      const u8 = new Uint8Array(e.data.buffer);
+      log("REPLY from device, reportId " + e.reportId + ":", "ok");
+      log("  " + Array.from(u8.slice(0, 24)).map(b => b.toString(16).padStart(2, "0")).join(" "));
+      log("  (A KeyFob would answer status 0x00. If you see a reply with different bytes, " +
+          "the device is alive but speaks a different protocol — expected for a real PicoKeys.)", "dim");
+    };
+    device.addEventListener("inputreport", onReport);
+    await device.sendReport(reportId, frame);
+    log("PING sent (" + frame.length + " bytes, reportId " + reportId + "). Waiting up to 2 s for a reply…", "dim");
+    await new Promise(r => setTimeout(r, 2000));
+    device.removeEventListener("inputreport", onReport);
+    if (!got) {
+      log("No reply within 2 s. The device is visible and opened, but it did not answer our " +
+          "clean-room protocol. A genuine PicoKeys runs its own firmware, so this is expected.", "dim");
+    }
+  } catch (e) {
+    log("PING failed: " + e.message, "err");
+  }
+};
+</script>
+</body>
+</html>

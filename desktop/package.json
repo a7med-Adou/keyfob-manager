@@ -1,0 +1,36 @@
+{
+  "name": "keyfob-manager",
+  "productName": "KeyFob Manager",
+  "version": "1.0.0",
+  "description": "KeyFob USB token manager (WebHID app packaged for the desktop)",
+  "main": "main.js",
+  "private": true,
+  "scripts": {
+    "start": "electron .",
+    "dist": "electron-builder --win portable"
+  },
+  "devDependencies": {
+    "electron": "^33.4.11",
+    "electron-builder": "^25.0.0"
+  },
+  "build": {
+    "appId": "org.keyfob.manager",
+    "files": [
+      "main.js",
+      "preload.js"
+    ],
+    "extraResources": [
+      {
+        "from": "../webapp",
+        "to": "webapp"
+      }
+    ],
+    "win": {
+      "target": "portable"
+    }
+  },
+  "allowScripts": {
+    "electron": true
+  }
+}
+

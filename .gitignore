@@ -1,0 +1,19 @@
+# Build outputs
+firmware/build/
+desktop/dist/
+tests/kfhost.exe
+*.uf2
+*.elf
+*.hex
+*.bin
+
+# Dependencies
+desktop/node_modules/
+
+# Python
+__pycache__/
+*.pyc
+
+# OS / editor noise
+Thumbs.db
+.DS_Store

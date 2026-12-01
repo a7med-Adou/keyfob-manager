@@ -1,0 +1,17 @@
+;
+; ws2812.pio - WS2812B driver (800 kHz wire protocol), one state machine.
+; Timing structure follows the standard open WS2812 PIO pattern also used by
+; Waveshare's official RP2350-USB-A RGB demo (T1=2, T2=5, T3=3 at 8 MHz SM clock).
+; pico_generate_pio_header() assembles this at build time.
+;
+.program ws2812
+.side_set 1 opt
+
+.wrap_target
+bitloop:
+    out x, 1            side 0    [2]  ; T3 cycles low (3)
+    jmp !x, do_zero     side 1    [1]  ; T1 cycles high start (2)
+    jmp bitloop         side 1    [4]  ; T2 cycles high (5) -> bit "1"
+do_zero:
+    nop                 side 0    [4]  ; T2 cycles low (5) -> bit "0"
+.wrap
