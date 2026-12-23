@@ -116,7 +116,7 @@ typedef struct __attribute__((packed)) {
     uint8_t  secret[KFP_SECRET_MAX];
 } kfp_slot_t;
 
-#define KFP_SLOT_SIZE (sizeof(kfp_slot_t)) /* 72 bytes */
+#define KFP_SLOT_SIZE (sizeof(kfp_slot_t)) /* 73 bytes */
 
 /* --- oath ----------------------------------------------------------------- */
 #define KFP_OATH_MAX        16u
@@ -143,7 +143,7 @@ typedef struct __attribute__((packed)) {
     uint8_t  secret[KFP_SECRET_MAX];
 } kfp_oath_t;
 
-#define KFP_OATH_SIZE (sizeof(kfp_oath_t)) /* 112 bytes */
+#define KFP_OATH_SIZE (sizeof(kfp_oath_t)) /* 109 bytes */
 
 /* INFO flags */
 #define KFP_INFO_FLAG_PIN_SET     0x01u

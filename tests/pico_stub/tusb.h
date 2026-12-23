@@ -54,6 +54,7 @@ static inline bool tud_hid_n_keyboard_report(uint8_t itf, uint8_t id, uint8_t mo
 /* --- descriptor lengths --- */
 #define TUD_CONFIG_DESC_LEN 9
 #define TUD_HID_DESC_LEN    9
+#define TUD_HID_INOUT_DESC_LEN (9 + 9 + 7 + 7)   /* config + HID + 2 EPs */
 
 #define CFG_TUD_ENDPOINT0_SIZE 64
 
@@ -62,11 +63,20 @@ static inline bool tud_hid_n_keyboard_report(uint8_t itf, uint8_t id, uint8_t mo
     0x09, TUSB_DESC_CONFIGURATION, ((total_len) & 0xFF), (((total_len) >> 8) & 0xFF), \
     (itfs), (cfg), (stridx), (attr), ((power_ma) + 0x40)
 
-#define TUD_HID_DESCRIPTOR(itf, stridx, protocol, report_desc_len, epout, epin, bufsize, interval) \
-    0x09, TUSB_DESC_CONFIGURATION, 0, 0, 0x01, 0x00, 0x00, 0x80, 0x32, \
-    0x09, 0x21, 0x11, 0x01, 0x00, 0x01, 0x22, ((report_desc_len) & 0xFF), (((report_desc_len) >> 8) & 0xFF)
+/* IN-only HID descriptor (matches the real 7-argument TinyUSB macro) */
+#define TUD_HID_DESCRIPTOR(itf, stridx, protocol, report_desc_len, epin, bufsize, interval) \
+    0x09, 0x04, (itf), 0x00, 0x01, 0x03, (protocol), (stridx), \
+    0x09, 0x21, 0x11, 0x01, 0x00, 0x01, 0x22, ((report_desc_len) & 0xFF), (((report_desc_len) >> 8) & 0xFF), \
+    0x07, 0x05, (epin), 0x81, ((bufsize) & 0xFF), (((bufsize) >> 8) & 0xFF), (interval)
 
 #define HID_REPORT_DESC_ID(id) 0x85, (id)
+#define HID_REPORT_ID(id)      0x85, (id)
+
+#define TUD_HID_INOUT_DESCRIPTOR(itf, stridx, protocol, report_desc_len, epout, epin, bufsize, interval) \
+    0x09, 0x04, (itf), 0x00, 0x02, 0x03, 0x00, (stridx), \
+    0x09, 0x21, 0x11, 0x01, 0x00, 0x01, 0x22, ((report_desc_len) & 0xFF), (((report_desc_len) >> 8) & 0xFF), \
+    0x07, 0x05, (epout), 0x02, ((bufsize) & 0xFF), (((bufsize) >> 8) & 0xFF), (interval), \
+    0x07, 0x05, (epin), 0x02, ((bufsize) & 0xFF), (((bufsize) >> 8) & 0xFF), (interval)
 
 #define TUD_HID_REPORT_DESC_KEYBOARD(...) \
     0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x85, 0x01, 0x05, 0x07, \

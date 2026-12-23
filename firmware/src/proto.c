@@ -67,6 +67,18 @@ static uint64_t s_unix_time;
 static bool     s_unlocked;
 static uint8_t  s_retries_left = KFP_PIN_RETRIES;
 
+/* Complete command payload, copied out of the reassembly buffer before
+ * dispatch (a new OUT report can arrive while a handler runs, e.g. during a
+ * touch wait). Static: 2 KiB must not live on the stack. */
+static uint8_t s_dispatch_buf[KFP_MAX_MESSAGE];
+
+/* Reboots are deferred until the OK response has been streamed out (and a
+ * short grace period has passed), otherwise the host never receives it. */
+typedef enum { REBOOT_NONE = 0, REBOOT_NORMAL, REBOOT_BOOTSEL } reboot_request_t;
+static reboot_request_t s_reboot_pending = REBOOT_NONE;
+static uint32_t         s_reboot_at_ms;
+#define REBOOT_GRACE_MS 100u
+
 /* forward decls */
 static void dispatch_command(uint16_t cmd, const uint8_t *payload, uint16_t len);
 static void respond(uint8_t status, const uint8_t *data, uint16_t len);
@@ -156,21 +168,32 @@ bool proto_task(void) {
 
     /* dispatch a complete command */
     if (s_msg.active && s_msg.got >= s_msg.len) {
-        uint8_t payload[KFP_MAX_MESSAGE];
         uint16_t plen = s_msg.len;
         uint8_t cmd = (uint8_t)s_msg.cmd;
         uint8_t seq = s_msg.seq;
         uint32_t cid = s_msg.cid;
-        memcpy(payload, s_msg.buf, plen);
+        memcpy(s_dispatch_buf, s_msg.buf, plen);
         s_msg.active = false;
 
         s_resp.cid = cid;
         s_resp.seq = seq;
         s_resp.sent = 0;
         s_resp.len = 0;
-        dispatch_command(cmd, payload, plen);
+        dispatch_command(cmd, s_dispatch_buf, plen);
         if (s_resp.len > 0) s_resp.active = true;
         return true;
+    }
+
+    /* perform a deferred reboot once the response is on the wire */
+    if (s_reboot_pending != REBOOT_NONE &&
+        to_ms_since_boot(get_absolute_time()) >= s_reboot_at_ms) {
+        reboot_request_t req = s_reboot_pending;
+        s_reboot_pending = REBOOT_NONE;   /* don't re-trigger while the reset lands */
+        if (req == REBOOT_BOOTSEL) {
+            rom_reboot(REBOOT2_FLAG_REBOOT_TYPE_BOOTSEL, 0, 0, 0);
+        } else {
+            watchdog_reboot(0, 0, 10);
+        }
     }
     return false;
 }
@@ -201,15 +224,26 @@ static void hash_pin(const char *pin, const uint8_t salt[16], uint8_t out[32]) {
 }
 
 static bool pin_is_set(void) {
+    /* A set PIN is stored as a non-zero hash; "no PIN" is an all-zero hash
+     * (factory defaults/reset). Check all 32 bytes, not just the first 8. */
     const uint8_t *h = store_get()->pin.hash;
-    for (int i = 0; i < 8; i++) if (h[i]) return true;
-    return false;
+    uint8_t acc = 0;
+    for (int i = 0; i < 32; i++) acc |= h[i];
+    return acc != 0;
+}
+
+/* Constant-time comparison, so PIN hash checks do not leak a matching
+ * prefix through response timing. */
+static bool ct_equal(const uint8_t *a, const uint8_t *b, size_t n) {
+    uint8_t diff = 0;
+    for (size_t i = 0; i < n; i++) diff |= (uint8_t)(a[i] ^ b[i]);
+    return diff == 0;
 }
 
 static bool pin_matches(const char *pin) {
     uint8_t h[32];
     hash_pin(pin, store_get()->pin.salt, h);
-    return memcmp(h, store_get()->pin.hash, 32) == 0;
+    return ct_equal(h, store_get()->pin.hash, 32);
 }
 
 /* require unlocked (PIN verified) for management actions */
@@ -261,7 +295,9 @@ static uint16_t build_info(uint8_t *out) {
 static uint16_t build_state(uint8_t *out) {
     const kf_state_t *st = store_get();
     uint16_t p = 0;
-    out[p++] = (uint8_t)(s_unlocked ? 0 : 1);
+    /* "locked" = a PIN is set AND this session is not unlocked yet.
+     * A device with no PIN configured is open for management. */
+    out[p++] = (uint8_t)((pin_is_set() && !s_unlocked) ? 1 : 0);
     out[p++] = (uint8_t)(pin_is_set() ? 1 : 0);
     out[p++] = s_retries_left;
     for (unsigned i = 0; i < KFP_SLOT_COUNT; i++) out[p++] = st->slots[i].type;
@@ -314,12 +350,14 @@ static void dispatch_command(uint16_t cmd, const uint8_t *payload, uint16_t len)
 
     case KFP_CMD_REBOOT:
         respond(KFP_OK, NULL, 0);
-        watchdog_reboot(0, 0, 10);
+        s_reboot_pending = REBOOT_NORMAL;
+        s_reboot_at_ms = to_ms_since_boot(get_absolute_time()) + REBOOT_GRACE_MS;
         break;
 
     case KFP_CMD_REBOOT_BOOTSEL:
         respond(KFP_OK, NULL, 0);
-        rom_reboot(REBOOT2_FLAG_REBOOT_TYPE_BOOTSEL, 0, 0, 0);
+        s_reboot_pending = REBOOT_BOOTSEL;
+        s_reboot_at_ms = to_ms_since_boot(get_absolute_time()) + REBOOT_GRACE_MS;
         break;
 
     case KFP_CMD_SET_TIME:
@@ -396,6 +434,7 @@ static void dispatch_command(uint16_t cmd, const uint8_t *payload, uint16_t len)
 
     case KFP_CMD_PIN_CHANGE: {
         if (!require_unlocked()) break;
+        if (!pin_is_set()) { respond(KFP_ERR_NO_PIN, NULL, 0); break; }
         if (st->pin.locked) { respond(KFP_ERR_PIN_REQUIRED, NULL, 0); break; }
         const char *old_pin = (const char *)payload;
         size_t ol = kstrnlen(old_pin, len);
@@ -416,6 +455,7 @@ static void dispatch_command(uint16_t cmd, const uint8_t *payload, uint16_t len)
     }
 
     case KFP_CMD_PIN_VERIFY: {
+        if (!pin_is_set()) { respond(KFP_ERR_NO_PIN, NULL, 0); break; }
         size_t pl = kstrnlen((const char *)payload, len);
         if (pl < KFP_PIN_MIN || pl > KFP_PIN_MAX) { respond(KFP_ERR_INVALID, NULL, 0); break; }
         if (st->pin.locked) { respond(KFP_ERR_PIN_REQUIRED, NULL, 0); break; }

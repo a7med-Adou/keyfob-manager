@@ -76,6 +76,22 @@ int main(void) {
                   "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
     }
 
+    /* --- SHA-256 in-place (PIN stretching relies on sha256_once(tmp,32,tmp)) --- */
+    {
+        uint8_t h1[32], h2[32], h3[32];
+        sha256_once("abc", 3, h1);
+        sha256_once(h1, 32, h2);            /* out-of-place reference */
+        memcpy(h3, h1, 32);
+        sha256_once(h3, 32, h3);            /* in-place */
+        checks++;
+        if (memcmp(h2, h3, 32) != 0) {
+            printf("FAIL sha256 in-place\n");
+            failures++;
+        } else {
+            printf("ok   sha256 in-place\n");
+        }
+    }
+
     /* --- SHA-1 --- */
     sha1_once("abc", 3, out);
     check_hex("sha1(abc)", out, 20, "a9993e364706816aba3e25717850c26c9cd0d89d");

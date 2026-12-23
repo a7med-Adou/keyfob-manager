@@ -32,26 +32,26 @@ instead of a command, followed by response data.
 | 0x01 | PING | arbitrary (≤512) | echo of request payload |
 | 0x02 | INFO | — | `u16 proto_ver, u16 fw_ver, char product[16], char platform[8], char serial_hex[16], u32 flags` |
 | 0x03 | MEMORY | — | `u32 total, u32 used, u32 free, u32 files` (bytes; files = stored records) |
-| 0x04 | REBOOT | — | none (device reboots) |
-| 0x05 | REBOOT_BOOTSEL | — | none (device reboots to USB bootloader) |
+| 0x04 | REBOOT | — | OK is streamed first; the device reboots ~100 ms later |
+| 0x05 | REBOOT_BOOTSEL | — | OK is streamed first; the device reboots to the USB bootloader ~100 ms later |
 | 0x06 | SET_TIME | `u64 unix_seconds` | — |
 | 0x07 | GET_TIME | — | `u64 unix_seconds` |
 | 0x08 | GET_CONFIG | — | Config (below) |
 | 0x09 | SET_CONFIG | Config (masked by `present_mask`) | — |
 | 0x0A | GET_STATE | — | `u8 locked, u8 pin_set, u8 retries_left, u8 slot_types[4], u8 oath_count, u8 touching` |
 | 0x0B | PIN_SET | `char pin[4..64]` (NUL-terminated; fails if a PIN exists) | — |
-| 0x0C | PIN_CHANGE | `char old_pin[] 0x00 char new_pin[]` | — |
-| 0x0D | PIN_VERIFY | `char pin[]` | — |
+| 0x0C | PIN_CHANGE | `char old_pin[] 0x00 char new_pin[]` | — (`ERR_NO_PIN` if no PIN is set) |
+| 0x0D | PIN_VERIFY | `char pin[]` | — (`ERR_NO_PIN` if no PIN is set; does not count a failed attempt in that case) |
 | 0x0E | LOCK | — | — |
 | 0x0F | SLOT_GET | `u8 index` | Slot (below) |
 | 0x10 | SLOT_SET | Slot | — (overwrites; secret never readable afterwards) |
 | 0x11 | SLOT_CLEAR | `u8 index` | — |
 | 0x12 | SLOT_TYPE | `u8 index` | — (types static password / HOTP via keyboard; needs keyboard interface + touch per slot config) |
-| 0x13 | CHALRESP | `u8 index, u8 touch, u8 rfu[2], u8 challenge[1..64]` | `u8 response[32]` (HMAC-SHA256, host verifies) |
+| 0x13 | CHALRESP | `u8 index, u8 touch, u8 rfu[2], u8 challenge[1..128]` | `u8 response[32]` (HMAC-SHA256, host verifies) |
 | 0x14 | OATH_LIST | — | `u8 count`, then count × OathEntry |
 | 0x15 | OATH_ADD | OathEntry | — |
 | 0x16 | OATH_DEL | `char label[] 0` | — |
-| 0x17 | OATH_CODE | `char label[] 0` | `char code[8+]`, `u8 kind (0=totp,1=hotp)` |
+| 0x17 | OATH_CODE | `char label[] 0` | `u8 kind (0=totp,1=hotp)`, then `char code[]` (ASCII digits, NUL not included) |
 | 0x1A | FACTORY_RESET | `u8 confirm` (0x5A) + touch required | — (erases PIN, slots, OATH, config) |
 
 ### Config struct (fixed layout, little-endian)
@@ -68,6 +68,7 @@ u8  presence_timeout  seconds (1..60)
 u8  rfu
 char name[32]         NUL-terminated device name (product string override source)
 ```
+Total: **40 bytes**.
 
 ### Slot struct (fixed layout, little-endian)
 ```
@@ -79,7 +80,8 @@ u32 counter           HOTP counter (0 for others)
 u8  secret_len        ≤64
 u8  secret[64]        static: password bytes; HOTP: ≥16 bytes; chalresp: 32
 ```
-`SLOT_GET` never returns the secret: `secret_len` and `secret` are zeroed.
+Total: **73 bytes**. `SLOT_GET` never returns the secret: `secret_len` and
+`secret` are zeroed.
 
 ### OathEntry (fixed layout, little-endian)
 ```
@@ -92,6 +94,7 @@ u64 counter           HOTP counter (device increments after each code)
 u8  secret_len        ≤64
 u8  secret[64]
 ```
+Total: **109 bytes**.
 
 ## Status codes
 ```
@@ -112,7 +115,12 @@ u8  secret[64]
 ```
 
 ## Security model
-- PIN is stored only as `SHA256(salt16 ‖ pin)` iterated 2000× with a random salt.
+- PIN is stored only as `SHA256(salt16 ‖ pin)` iterated 2000× with a random salt;
+  hash comparison is constant-time.
+- `GET_STATE.locked` means "a PIN is set AND this session is not unlocked yet".
+  A device with **no PIN configured is open for management** (`pin_set = 0`).
+- `PIN_VERIFY`/`PIN_CHANGE` on a device with no PIN return `ERR_NO_PIN` and do
+  not consume retry attempts.
 - Wrong-PIN attempts decrement a counter (start 8). At 0 the device is
   **locked**; only `FACTORY_RESET` (with physical touch) restores it by wiping
   secrets.

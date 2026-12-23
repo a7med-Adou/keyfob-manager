@@ -50,12 +50,14 @@ STATUS = {
     0x7F: "internal error",
 }
 
-CONFIG_SIZE = 40
-SLOT_SIZE = 72
-OATH_SIZE = 112
+CONFIG_SIZE = 40   # packed kfp_config_t
+SLOT_SIZE = 73     # packed kfp_slot_t: 4x u8 + u32 counter + u8 len + secret[64]
+OATH_SIZE = 109    # packed kfp_oath_t: label[32] + 4x u8 + u64 counter + u8 len + secret[64]
 NAME_MAX = 32
 LABEL_MAX = 32
 SECRET_MAX = 64
+
+CID_BYTES = struct.pack("<I", CID)
 
 
 def status_text(code: int) -> str:
@@ -69,6 +71,40 @@ def parse_secret(s: str) -> bytes:
         return bytes.fromhex(s)
     pad = "=" * (-len(s) % 8)
     return base64.b32decode(s.upper() + pad)
+
+
+# ------------------------------------------------------- payload builders --
+# Pure functions (no I/O) so tests/test_keyfobctl.py can verify the wire
+# layouts against the packed C structs without a device.
+
+def build_config_payload(*, mask: int, brightness: int = 0, flags: int = 0,
+                         presence_timeout: int = 0, name: bytes = b"") -> bytes:
+    assert len(name) <= NAME_MAX
+    return struct.pack("<IBBBB", mask, brightness, flags, presence_timeout, 0) \
+        + name.ljust(NAME_MAX, b"\x00")
+
+
+def build_slot_payload(index: int, stype: int, secret: bytes,
+                       require_touch: bool = False, counter: int = 0) -> bytes:
+    if len(secret) > SECRET_MAX:
+        raise ValueError("secret too long (max 64 bytes)")
+    payload = struct.pack("<BBBB", index, stype, 1 if require_touch else 0, 0)
+    payload += struct.pack("<I", counter)
+    payload += bytes([len(secret)]) + secret.ljust(SECRET_MAX, b"\x00")
+    assert len(payload) == SLOT_SIZE
+    return payload
+
+
+def build_oath_payload(label: str, kind: int, algo: int, digits: int, period: int,
+                       counter: int, secret: bytes) -> bytes:
+    if len(secret) > SECRET_MAX:
+        raise ValueError("secret too long (max 64 bytes)")
+    payload = label.encode()[:LABEL_MAX - 1].ljust(LABEL_MAX, b"\x00")
+    payload += bytes([kind, algo, digits, period])
+    payload += struct.pack("<Q", counter)
+    payload += bytes([len(secret)]) + secret.ljust(SECRET_MAX, b"\x00")
+    assert len(payload) == OATH_SIZE
+    return payload
 
 
 # ---------------------------------------------------------------- transport --
@@ -120,9 +156,15 @@ class KeyFob:
         expect = None
         deadline = time.time() + timeout_ms / 1000
         while time.time() < deadline:
-            data = bytes(self.dev.read(REPORT, timeout_ms=max(1, int((deadline - time.time()) * 1000))))
+            # Read REPORT+1: on Windows hidapi prepends a report-ID byte (0x00)
+            # even for devices without report IDs, yielding 65 bytes.
+            data = bytes(self.dev.read(REPORT + 1, timeout_ms=max(1, int((deadline - time.time()) * 1000))))
             if not data:
                 continue
+            if len(data) >= 5 and data[0] == 0 and data[1:5] == CID_BYTES:
+                data = data[1:]          # strip the Windows report-ID byte
+            if len(data) < 5 or data[0:4] != CID_BYTES:
+                continue                 # unrelated report: ignore
             seq_r = data[4]
             body = data[5:REPORT]
             if seq_r & SEQ_INIT:
@@ -192,7 +234,8 @@ class KeyFob:
         if name is not None:
             mask |= 0x08
             n = name.encode()[:NAME_MAX - 1]
-        payload = struct.pack("<IBBBB", mask, b, f, t, 0) + n.ljust(NAME_MAX, b"\x00")
+        payload = build_config_payload(mask=mask, brightness=b, flags=f,
+                                       presence_timeout=t, name=n)
         return self.command(CMD["SET_CONFIG"], payload)
 
     def pin_set(self, pin: str):
@@ -212,11 +255,7 @@ class KeyFob:
         return {"index": index, "type": stype, "require_touch": bool(touch), "counter": counter}
 
     def slot_set(self, index, stype, secret, require_touch=False, counter=0):
-        if len(secret) > SECRET_MAX:
-            raise ValueError("secret too long (max 64 bytes)")
-        payload = struct.pack("<BBBB", index, stype, 1 if require_touch else 0, 0)
-        payload += struct.pack("<I", counter)
-        payload += bytes([len(secret)]) + secret.ljust(SECRET_MAX, b"\x00")
+        payload = build_slot_payload(index, stype, secret, require_touch, counter)
         return self.command(CMD["SLOT_SET"], payload)
 
     def slot_clear(self, index: int):
@@ -242,12 +281,7 @@ class KeyFob:
         return out
 
     def oath_add(self, label, kind, algo, digits, period, counter, secret):
-        if len(secret) > SECRET_MAX:
-            raise ValueError("secret too long (max 64 bytes)")
-        payload = label.encode()[:LABEL_MAX - 1].ljust(LABEL_MAX, b"\x00")
-        payload += bytes([kind, algo, digits, period])
-        payload += struct.pack("<Q", counter)
-        payload += bytes([len(secret)]) + secret.ljust(SECRET_MAX, b"\x00")
+        payload = build_oath_payload(label, kind, algo, digits, period, counter, secret)
         return self.command(CMD["OATH_ADD"], payload)
 
     def oath_del(self, label: str):
@@ -292,7 +326,11 @@ def main():
     p.add_argument("--timeout", type=int, help="presence timeout seconds")
     p.add_argument("--name")
     p.add_argument("--steady", action="store_true", help="LED steady (no blink)")
+    p.add_argument("--no-steady", action="store_true", help="LED blinks when idle")
+    p.add_argument("--keyboard", action="store_true", help="enable typing interface")
     p.add_argument("--no-keyboard", action="store_true", help="disable typing interface")
+    p.add_argument("--touch-typing", action="store_true", help="typing requires touch")
+    p.add_argument("--no-touch-typing", action="store_true", help="typing does not require touch")
 
     p = sub.add_parser("slot", help="show slot")
     p.add_argument("index", type=int, choices=range(0, 4))
@@ -360,13 +398,19 @@ def main():
         print(json.dumps(kf.config(), indent=2))
     elif args.cmd == "set-config":
         require_unlocked(kf)
-        flags = 0
-        if args.steady:
-            flags |= 0x01
-        if args.no_keyboard:
-            pass  # clear keyboard bit
-        else:
-            flags |= 0x04
+        # Flags are read-modify-write: only the bits the user named are
+        # changed, so unrelated settings survive (previously every set-config
+        # call reset flags to "keyboard on", wiping e.g. touch requirements).
+        flags = None
+        if args.steady or args.no_steady or args.keyboard or args.no_keyboard \
+                or args.touch_typing or args.no_touch_typing:
+            flags = kf.config()["flags"]
+            if args.steady:        flags = (flags | 0x01) & 0xFF
+            if args.no_steady:     flags = (flags & ~0x01) & 0xFF
+            if args.keyboard:      flags = (flags | 0x04) & 0xFF
+            if args.no_keyboard:   flags = (flags & ~0x04) & 0xFF
+            if args.touch_typing:  flags = (flags | 0x02) & 0xFF
+            if args.no_touch_typing: flags = (flags & ~0x02) & 0xFF
         kf.set_config(brightness=args.brightness, flags=flags,
                       presence_timeout=args.timeout, name=args.name)
         print("configuration applied")

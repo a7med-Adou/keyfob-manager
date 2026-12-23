@@ -35,10 +35,15 @@ bool presence_wait(uint32_t timeout_ms) {
             pressed = false;
         } else if (pressed &&
                    to_ms_since_boot(get_absolute_time()) - pressed_since >= 20) {
-            /* small extra hold so the release is deliberate too */
+            /* small extra hold so the release is deliberate too; bounded by
+             * the same timeout so a stuck-held pad cannot hang the command */
+            uint32_t hold_start = to_ms_since_boot(get_absolute_time());
             while (presence_raw()) {
                 if (s_tick) s_tick();
                 tight_loop_contents();
+                if (to_ms_since_boot(get_absolute_time()) - hold_start > timeout_ms) {
+                    return false;
+                }
             }
             return true;
         }

@@ -33,8 +33,8 @@ const PROTO = {
     0x7F: 'internal error',
   },
   CONFIG_SIZE: 40,
-  SLOT_SIZE: 72,
-  OATH_SIZE: 112,
+  SLOT_SIZE: 73,   /* packed kfp_slot_t: 4x u8 + u32 + u8 + secret[64] */
+  OATH_SIZE: 109,  /* packed kfp_oath_t: label[32] + 4x u8 + u64 + u8 + secret[64] */
   NAME_MAX: 32,
   SECRET_MAX: 64,
   LABEL_MAX: 32,
@@ -87,7 +87,7 @@ function hexToBytes(s) {
   const clean = s.replace(/[^0-9a-fA-F]/g, '');
   if (clean.length % 2) throw new Error('hex string has odd length');
   const out = new Uint8Array(clean.length / 2);
-  for (let i = 0; i < out.length; i++) out[i] = parseInt(clean.substr(i * 2, 2), 16);
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(clean.substring(i * 2, i * 2 + 2), 16);
   return out;
 }
 
@@ -154,7 +154,10 @@ class KeyFob {
     if (this.dev?.opened) await this.dev.close();
     this.dev = null;
     this.rx = null;
-    for (const p of this.pending) p.reject(new Error('device disconnected'));
+    for (const p of this.pending) {
+      clearTimeout(p.timer);
+      p.reject(new Error('device disconnected'));
+    }
     this.pending = [];
   }
 
@@ -188,10 +191,11 @@ class KeyFob {
     this.rx = null;
     const p = this.pending.shift();
     if (!p) { log('unsolicited response received'); return; }
+    clearTimeout(p.timer);
     p.resolve({ status: buf[0], data: buf.slice(3) });
   }
 
-  async _send(cmd, payload = new Uint8Array(0)) {
+  async _send(cmd, payload = new Uint8Array(0), timeoutMs = 35000) {
     if (!this.connected) throw new Error('not connected');
     const msg = new Uint8Array(3 + payload.length);
     msg[0] = cmd;
@@ -210,7 +214,17 @@ class KeyFob {
       await this.dev.sendReport(0, report);
       if (take <= 0 || off + take >= msg.length) break;
     }
-    return new Promise((resolve, reject) => this.pending.push({ resolve, reject }));
+    return new Promise((resolve, reject) => {
+      const entry = { resolve, reject, timer: null };
+      /* Never leave a command hanging forever if the device stops responding
+         (e.g. it rebooted): reject after the timeout and drop the entry. */
+      entry.timer = setTimeout(() => {
+        const i = this.pending.indexOf(entry);
+        if (i >= 0) this.pending.splice(i, 1);
+        reject(new Error(`timeout waiting for response to command 0x${cmd.toString(16).padStart(2, '0')}`));
+      }, timeoutMs);
+      this.pending.push(entry);
+    });
   }
 
   /* ---- typed command helpers ---- */
@@ -236,17 +250,17 @@ class KeyFob {
     throw new Error(statusText(r.status));
   }
   async pinSet(pin) {
-    return assertOk(await this._send(PROTO.CMD.PIN_SET, textToBytes(pin, PROTO.SECRET_MAX)), 'PIN_SET');
+    /* 65 bytes: up to 64 PIN chars + NUL (KFP_PIN_MAX = 64) */
+    return assertOk(await this._send(PROTO.CMD.PIN_SET, textToBytes(pin, 65)), 'PIN_SET');
   }
   async pinChange(oldPin, newPin) {
-    const p = new Uint8Array(128);
-    p.set(textToBytes(oldPin, 63), 0);
-    p[63] = 0; /* explicit separator (textToBytes already NUL-fills) */
-    p.set(textToBytes(newPin, 64), 64);
+    const p = new Uint8Array(130);
+    p.set(textToBytes(oldPin, 65), 0);
+    p.set(textToBytes(newPin, 65), 65);
     return assertOk(await this._send(PROTO.CMD.PIN_CHANGE, p), 'PIN_CHANGE');
   }
   async pinVerify(pin) {
-    return this._send(PROTO.CMD.PIN_VERIFY, textToBytes(pin, PROTO.SECRET_MAX));
+    return this._send(PROTO.CMD.PIN_VERIFY, textToBytes(pin, 65));
   }
   async lock() { return assertOk(await this._send(PROTO.CMD.LOCK), 'LOCK'); }
   async slotGet(index) {
@@ -306,7 +320,8 @@ class KeyFob {
     return { kind: r[0], code: bytesToText(r, 1, 9) };
   }
   async factoryReset() {
-    return assertOk(await this._send(PROTO.CMD.FACTORY_RESET, new Uint8Array([0x5A])), 'FACTORY_RESET');
+    /* touch wait can take up to 30 s on the device */
+    return assertOk(await this._send(PROTO.CMD.FACTORY_RESET, new Uint8Array([0x5A]), 45000), 'FACTORY_RESET');
   }
 }
 
@@ -452,14 +467,16 @@ $('btn-apply-config').addEventListener('click', () => guard(async () => {
 /* ---- security ---- */
 async function stateUnlocked() {
   const s = await device.getState();
-  return s[0] === 0;
+  /* s[1] = pin_set, s[0] = locked. A device with no PIN configured is open
+     for management even though it starts out "not unlocked". */
+  return s[1] === 0 || s[0] === 0;
 }
 
 async function refreshState() {
   if (!device.connected) { $('s-locked').textContent = '—'; return; }
   try {
     const s = await device.getState();
-    $('s-locked').textContent = s[0] ? 'yes' : 'no';
+    $('s-locked').textContent = s[1] === 0 ? 'no PIN set' : (s[0] ? 'yes' : 'no');
     $('s-retries').textContent = String(s[2]);
   } catch (e) {
     log(`state refresh failed: ${e.message}`);

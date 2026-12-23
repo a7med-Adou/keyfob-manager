@@ -1,10 +1,15 @@
 #!/usr/bin/env bash
-# Host-side syntax check of all firmware sources using stub SDK headers.
-# Usage: tests/check_firmware.sh [path-to-gcc]
+# Host-side compile check of all firmware sources using stub SDK headers.
+#
+# Each source is fully compiled to an object file (stronger than
+# -fsyntax-only, and works with both GCC and `zig cc`). No linking is done;
+# this validates the sources against the stub API, not the real SDK signatures.
+#
+# Usage: tests/check_firmware.sh [compiler]   (default: gcc; e.g. "zig cc")
 set -e
-GCC="${1:-gcc}"
+CC="${1:-gcc}"
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
-FLAGS="-std=c11 -Wall -Wextra -fsyntax-only"
+FLAGS="-std=c11 -Wall -Wextra"
 INCS="-I $DIR/tests/pico_stub -I $DIR/firmware/src -I $DIR/common"
 FILES="$DIR/firmware/src/main.c $DIR/firmware/src/proto.c $DIR/firmware/src/store.c \
 $DIR/firmware/src/otp.c $DIR/firmware/src/led.c $DIR/firmware/src/presence.c \
@@ -23,8 +28,12 @@ static inline pio_sm_config ws2812_program_get_default_config(uint offset) {
 }
 #endif
 EOH
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+i=0
 for f in $FILES; do
+    i=$((i + 1))
     echo "== $f"
-    $GCC $FLAGS $INCS -DPICO_UNIQUE_BOARD_ID_SIZE_BYTES=8 "$f"
+    $CC $FLAGS -c $INCS -DPICO_UNIQUE_BOARD_ID_SIZE_BYTES=8 "$f" -o "$TMP/f$i.o"
 done
-echo "all firmware sources passed syntax check"
+echo "all firmware sources passed compile check"

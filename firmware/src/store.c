@@ -11,6 +11,7 @@
 #include "hardware/flash.h"
 #include "hardware/sync.h"
 #include <string.h>
+#include <stddef.h>
 #include <assert.h>
 
 #define STORE_MAGIC      0x4B463142u   /* "KF1B" */
@@ -67,41 +68,46 @@ static void install_defaults(void) {
 }
 
 /* --- bank io ---------------------------------------------------------------- */
-static bool load_bank(int bank) {
+/* Validate bank `bank` (header fields, payload CRC32, state magic) and fill
+ * `hdr`. Does NOT touch the live state, so both banks can be inspected before
+ * choosing the newest one. */
+static bool bank_ok(int bank, store_header_t *hdr) {
     const uint8_t *base = BANK_A(bank);
+    memcpy(hdr, base, HEADER_SIZE);
+    if (hdr->magic != STORE_MAGIC || hdr->version != STORE_VERSION) return false;
+    if (hdr->length != sizeof(kf_state_t)) return false;
+    if (crc32_calc(base + HEADER_SIZE, hdr->length) != hdr->crc32) return false;
+    uint32_t magic_ok;
+    memcpy(&magic_ok, base + HEADER_SIZE + offsetof(kf_state_t, magic_ok),
+           sizeof(magic_ok));
+    return magic_ok == STORE_MAGIC;
+}
+
+/* Validate bank `bank` and, if valid, load it into the live state. */
+static bool load_bank(int bank) {
     store_header_t hdr;
-    memcpy(&hdr, base, HEADER_SIZE);
-    if (hdr.magic != STORE_MAGIC || hdr.version != STORE_VERSION) return false;
-    if (hdr.length != sizeof(kf_state_t)) return false;
-    uint32_t crc = crc32_calc(base + HEADER_SIZE, hdr.length);
-    if (crc != hdr.crc32) return false;
-    kf_state_t tmp;
-    memcpy(&tmp, base + HEADER_SIZE, sizeof(tmp));
-    if (tmp.magic_ok != STORE_MAGIC) return false;
-    s_state = tmp;
+    if (!bank_ok(bank, &hdr)) return false;
+    memcpy(&s_state, BANK_A(bank) + HEADER_SIZE, sizeof(s_state));
     s_generation = hdr.generation;
     return true;
 }
 
 bool store_init(void) {
-    bool a = load_bank(0);
-    bool b = load_bank(1);
-    if (a && b) {
-        /* keep the loaded one; if it is bank B and B's generation is newer we
-         * would have loaded B anyway; reload B over A if B is newer. */
-        store_header_t ha, hb;
-        memcpy(&ha, BANK_A(0), HEADER_SIZE);
-        memcpy(&hb, BANK_A(1), HEADER_SIZE);
-        if (hb.generation > ha.generation) {
-            load_bank(1);  /* selects B into s_state */
-            s_active_bank = 1;
-        } else {
-            s_active_bank = 0;
-        }
-    } else if (a) {
-        s_active_bank = 0;
-    } else if (b) {
-        s_active_bank = 1;
+    /* Inspect BOTH banks first, then load the valid one with the highest
+     * generation. (Loading A then B unconditionally used to leave the older
+     * bank's state live whenever bank A was newer.) */
+    store_header_t ha, hb;
+    bool a = bank_ok(0, &ha);
+    bool b = bank_ok(1, &hb);
+    int pick = -1;
+    if (a && b)      pick = (hb.generation > ha.generation) ? 1 : 0;
+    else if (a)      pick = 0;
+    else if (b)      pick = 1;
+    if (pick >= 0) {
+        const store_header_t *h = pick ? &hb : &ha;
+        memcpy(&s_state, BANK_A(pick) + HEADER_SIZE, sizeof(s_state));
+        s_generation = h->generation;
+        s_active_bank = pick;
     } else {
         install_defaults();
         s_generation = 1;
@@ -116,8 +122,11 @@ kf_state_t *store_edit(void)      { return &s_state; }
 
 bool store_commit(void) {
     int target = (s_active_bank == 0) ? 1 : 0;
+    /* Static, not stack: a 4 KiB stack buffer can overflow the default
+     * Pico SDK stack, especially when commit happens inside a command
+     * handler that already uses stack space. */
+    static uint8_t buf[STORE_BANK_SIZE];
     uint32_t ints = save_and_disable_interrupts();
-    uint8_t buf[STORE_BANK_SIZE];
     memset(buf, 0xFF, sizeof(buf));
     store_header_t hdr = {
         .magic = STORE_MAGIC,

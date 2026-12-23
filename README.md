@@ -72,9 +72,14 @@ keyfob/
 ├── host/
 │   └── keyfobctl.py          Python CLI (`pip install hid`)
 └── tests/
-    ├── host_test/main.c      RFC vector tests for crypto + OTP (runs on PC)
-    ├── check_firmware.sh     gcc -fsyntax-only pass over all firmware sources
-    └── pico_stub/            minimal SDK/TinyUSB stub headers for the syntax check
+    ├── run_all.sh            runs the whole host-side suite (see *Testing*)
+    ├── host_test/
+    │   ├── main.c            RFC vector tests for crypto + OTP (runs on PC)
+    │   └── store_test.c      flash persistence tests, emulated flash (runs on PC)
+    ├── test_keyfobctl.py     Python unit tests for the CLI payload builders
+    ├── check_firmware.sh     compile check of all firmware sources (stub SDK)
+    └── pico_stub/            minimal SDK/TinyUSB stub headers for the checks
+├── .github/workflows/ci.yml  runs tests/run_all.sh on every push and PR
 ```
 
 ## Hardware target and pin map
@@ -106,12 +111,40 @@ cmake --build build
 
 Output: `build/keyfob.uf2`.
 
-**Note:** no ARM toolchain was available on the machine where this project was
-written, so the ARM build has **not been executed here**. All firmware sources
-pass a GCC syntax check with stub SDK headers (`tests/check_firmware.sh`), and
-the portable logic (crypto, OTP) passes its RFC-vector test suite (see
-*Verification*), but the first real cross-compile may surface link-level
-issues; they should be limited to SDK wiring, not logic.
+The host-side suite (`tests/run_all.sh`) compiles every firmware source against
+stub SDK headers and runs the portable logic (crypto, OTP, persistence) on the
+PC. The ARM cross-compile itself needs the Pico SDK toolchain — see
+*Verification status*.
+
+## Testing (host side)
+
+Everything that does not need the board or an ARM toolchain runs on a PC:
+
+```bash
+tests/run_all.sh              # default compiler: gcc; pass another as $1, e.g. "zig cc"
+```
+
+It runs five stages:
+
+1. **Crypto + OTP RFC vectors** — `tests/host_test/main.c`: SHA-256/SHA-1,
+   HMAC RFC 4231/2202, HOTP RFC 4226, TOTP RFC 6238 (SHA-1 and SHA-256), and
+   in-place hashing (used by PIN stretching). 28 checks.
+2. **Flash persistence** — `tests/host_test/store_test.c` executes the real
+   `store.c` against an emulated 2 MiB flash: default install, commit bank
+   alternation, newest-generation-wins after reboot (regression test), CRC
+   corruption fallback and self-heal. 21 checks. It also asserts the packed
+   protocol struct sizes (40/73/109 bytes) shared with the host apps.
+3. **Firmware compile check** — all 12 firmware sources compiled with
+   `-Wall -Wextra` against the stub SDK headers in `tests/pico_stub/`
+   (`tests/check_firmware.sh`).
+4. **JS syntax** — `node --check` on the web app and the desktop wrapper.
+5. **CLI** — `py_compile` plus unit tests (`tests/test_keyfobctl.py`): payload
+   layouts, secret parsing, and CLI↔C-header command/status constant sync.
+   16 tests.
+
+Set `PYTHON`/`NODE` to override the interpreter names (useful on Windows).
+GitHub Actions (`.github/workflows/ci.yml`) runs the same suite on every push
+and pull request.
 
 ## Flash
 
@@ -198,22 +231,26 @@ SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1234", ATTRS{idProduct}=="4001", MODE="06
 
 then `sudo udevadm control --reload && sudo udevadm trigger`.
 
-## Verification performed
+## Verification status
 
-| Check | Result | How |
-|---|---|---|
-| Crypto + OTP correctness | **27/27 pass** | `tests/host_test/main.c` — SHA-256/SHA-1 and HMAC RFC 4231/2202 vectors, full HOTP RFC 4226 sequence, TOTP RFC 6238 (SHA-1 and SHA-256), built with native GCC 16.2 (WinLibs) |
-| Firmware syntax | **all 12 sources pass** | `tests/check_firmware.sh` with GCC `-fsyntax-only` against stub SDK headers |
-| Web app JS syntax | pass | `node --check webapp/app.js` |
-| CLI syntax | pass | `python -m py_compile host/keyfobctl.py` |
-| CLI secret parsing | pass | exercised `parse_secret` (hex and base32) |
-| Firmware ARM build | **pass, zero warnings** | Pico SDK 2.1.1 + TinyUSB, ARM GNU Toolchain 14.3.Rel1, `PICO_BOARD=pico2`, Ninja; output `build/keyfob.uf2` (67,584 bytes) |
-| USB enumeration (hardware) | **verified** | Waveshare RP2350-USB-A: composite device VID_1234/PID_4001, MI_00 vendor HID + MI_01 keyboard, serial from flash ID |
-| Protocol round-trip (hardware) | **verified** | `ping` (1.9 ms), `info`, `state`, `config`, `slot 0..3`, `oath-list` all return correct factory-default data via `host/keyfobctl.py` |
-| Web app JS syntax | pass | `node --check webapp/app.js` |
-| CLI syntax | pass | `python -m py_compile host/keyfobctl.py` |
-| CLI secret parsing | pass | exercised `parse_secret` (hex and base32) |
-| **USB / LED / persistence / typing on hardware** | **partially verified** | enumeration + read-only commands verified live; LED patterns, flash persistence across replug, typing, presence, PIN flows still to be exercised (see test plan) |
+**Host-side (reproducible anywhere — see *Testing*):** all stages of
+`tests/run_all.sh` pass: 28 crypto/OTP RFC-vector checks, 21 flash-persistence
+checks (including the bank-selection regression test), all 12 firmware sources
+compile clean with `-Wall -Wextra` against the stub SDK headers, JS syntax
+checks pass, and the 16 Python unit tests pass. The same suite runs in GitHub
+Actions on every push and pull request.
+
+**Previously verified on hardware** (Waveshare RP2350-USB-A, before the host-side
+suite existed): USB enumeration as a composite device VID_1234/PID_4001 (MI_00
+vendor HID + MI_01 keyboard, serial from flash ID) and read-only protocol
+round-trips (`ping`, `info`, `state`, `config`, `slot 0..3`, `oath-list`) via
+`host/keyfobctl.py`.
+
+**Not verified in this environment:** the ARM cross-compile (`cmake --build` with
+the Pico SDK — link-level SDK issues would surface there; `hardware_flash`,
+`hardware_watchdog` and `hardware_sync` are now linked explicitly), and on-board
+LED patterns, persistence across replug, typing, presence and PIN flows. Follow
+the *Hardware test plan* below with the board.
 
 ## Limitations and assumptions
 
@@ -221,8 +258,9 @@ then `sudo udevadm control --reload && sudo udevadm trigger`.
    three firmwares implementing full token standards. Reimplementing CTAP2
    was out of scope for a verifiable deliverable; KeyFob implements the
    management/OTP surface that could be verified from documentation.
-2. **Windows hidapi quirk:** writes need an explicit `0x00` report-id prefix
-   (`keyfobctl.py` handles this; raw hidapi scripts must too).
+2. **Windows hidapi quirks:** writes need an explicit `0x00` report-id prefix
+   and reads prepend a report-id byte even for unnumbered reports;
+   `keyfobctl.py` handles both.
 3. **No hardware was exercised for LED patterns, persistence, typing,
    presence, or PIN flows yet** — enumeration and read-only protocol commands
    were verified live on the Waveshare board; the rest is covered by the
@@ -238,9 +276,10 @@ then `sudo udevadm control --reload && sudo udevadm trigger`.
 7. VID/PID are fixed at compile time (`0x1234`/`0x4001`, USB-IF test IDs);
    unlike the original app there is **no runtime VID/PID commissioning** —
    change `VID`/`PID` in `firmware/src/usb_descriptors.c` and rebuild.
-8. The web app and CLI implement KFP v1 per `docs/protocol.md`; they have been
-   syntax-checked and logic-reviewed, but end-to-end USB round-trips were not
-   observed without hardware.
+8. The web app and CLI implement KFP v1 per `docs/protocol.md` and are covered
+   by host-side tests (layout/constants cross-checks); the CLI's read-only
+   round-trips were verified on the board (see *Verification status*), but the
+   web app has not been exercised end-to-end against hardware.
 
 ## Hardware test plan (once you have the board)
 

@@ -64,6 +64,9 @@ target_link_libraries(keyfob PRIVATE
     pico_multicore
     pico_rand
     hardware_pio
+    hardware_flash       # store.c: flash_range_erase/program
+    hardware_watchdog    # proto.c: watchdog_reboot
+    hardware_sync        # store.c: save_and_disable_interrupts
     tinyusb_device
 )
 
